@@ -9,6 +9,7 @@ and telling those two apart correctly is the whole job.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
@@ -597,6 +598,35 @@ class TestClosing:
         portal = bare()
         await portal.async_close()
         await portal.async_close()
+
+
+class TestAdoptingANewIdentitySession:
+    """After a silent passkey sign-in, the portal starts again from it."""
+
+    async def test_the_new_cookies_replace_the_old_ones_wholesale(self) -> None:
+        # Merging would mix routing cookies from two sign-ins, which lands on
+        # an identity node that never heard of the session.
+        portal = bare(_cookies={"SSOSession": "dead", "lbcookie": "02"})
+        await portal.async_adopt_identity({"SSOSession": "fresh"})
+        assert portal._cookies == {"SSOSession": "fresh"}
+
+    async def test_the_dead_portal_session_is_dropped_with_them(self) -> None:
+        # It was refused, which is why we are here; resuming it would only be
+        # refused again before the new identity session got a look in.
+        session = Routed()
+        session.closed = False
+        portal = bare(
+            _session=session,
+            _base=JAGUAR,
+            _portal_cookies={"JSESSIONID": "dead"},
+            _portal_base=JAGUAR,
+            _minted=datetime.now(UTC),
+        )
+        await portal.async_adopt_identity({"SSOSession": "fresh"})
+        assert portal._session is None
+        assert portal._portal_cookies == {}
+        assert portal._portal_base is None
+        assert portal.session_age == "age unknown"
 
 
 class TestBuildingTheSession:

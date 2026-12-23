@@ -113,6 +113,11 @@ PORTAL_VEHICLES_TTL = timedelta(hours=24)
 # enough not to knock repeatedly at a door only the user can open, short enough
 # that a transient failure heals itself instead of needing a restart.
 PORTAL_RETRY_AFTER = timedelta(hours=6)
+# The shortest gap between two silent passkey sign-ins. A sign-in is a whole
+# ForgeRock journey plus a token exchange; the refresh token and the portal
+# can both report a dead session within seconds of each other, and a journey
+# JLR are refusing must not be retried on every poll until someone notices.
+PASSKEY_SIGN_IN_FLOOR = timedelta(minutes=10)
 # Repair issue raised when only an interactive sign-in can restore location.
 ISSUE_PORTAL_SIGNED_OUT = "portal_signed_out"
 
@@ -127,6 +132,12 @@ IDENTITY_REALM = "realms/root/realms/customer"
 AUTHENTICATE_URL = (
     f"{IDENTITY_BASE}/json/{IDENTITY_REALM}/authenticate"
     "?authIndexType=service&authIndexValue=b2c-acr-2"
+)
+# JLR's own journey for adding a passkey to an account. Run on the session a
+# completed sign-in leaves behind: it asks for nothing but the new credential.
+REGISTER_PASSKEY_URL = (
+    f"{IDENTITY_BASE}/json/{IDENTITY_REALM}/authenticate"
+    "?authIndexType=service&authIndexValue=register-webauthn-device"
 )
 AUTHORIZE_URL = f"{IDENTITY_BASE}/oauth2/{IDENTITY_REALM}/authorize"
 ACCESS_TOKEN_URL = f"{IDENTITY_BASE}/oauth2/{IDENTITY_REALM}/access_token"
@@ -263,6 +274,11 @@ CONF_PORTAL_MINTED = "portal_minted"
 # registry, by kind. Without it a unit the integration forced and a unit the
 # user picked by hand look identical, and clearing "ours" cleared theirs (#40).
 CONF_APPLIED_UNITS = "applied_units"
+
+# Home Assistant's own passkey on the account, private key included. It signs
+# in without a password or an emailed code, so it is a credential in the full
+# sense: redacted from diagnostics, never logged.
+CONF_PASSKEY = "passkey"
 
 # ---- Options keys ----
 OPT_DISTANCE_UNIT = "distance_unit"

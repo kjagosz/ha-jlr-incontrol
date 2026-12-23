@@ -16,6 +16,16 @@
           "code": "Verification code"
         }
       },
+      "passkey": {
+        "title": "Let Home Assistant sign itself in?",
+        "description": "You're signed in as {email}. Home Assistant can now add a passkey of its own to your Jaguar Land Rover account. When the saved sign-in expires, it uses that passkey to sign itself back in, so you won't be asked for your password or an emailed code again.\n\nThe passkey is stored only in this Home Assistant and appears in your JLR account's sign-in settings, where you can remove it at any time.",
+        "data": {
+          "passkey": "Create a passkey for Home Assistant"
+        },
+        "data_description": {
+          "passkey": "Recommended. If it can't be created, setup carries on without it."
+        }
+      },
       "reauth_confirm": {
         "title": "Sign in to Jaguar Land Rover again",
         "description": "The saved sign-in for {email} has expired, so vehicle location and names can no longer be refreshed. Live vehicle status is unaffected and keeps working throughout. Enter your password and JLR will email a new verification code. Your entities, history and automations are kept.",

@@ -155,6 +155,25 @@ class JlrPortal:
         """Whether there is a session to try at all."""
         return bool(self._cookies)
 
+    async def async_adopt_identity(self, cookies: dict[str, str]) -> None:
+        """Take a fresh identity session, from a silent passkey sign-in.
+
+        The portal session goes with the old identity cookies. Usually it is
+        why we signed in at all, and is dead; when the sign-in was for the
+        refresh token instead, re-minting from a two-hour-fresh identity
+        session costs one login chain and buys the longest window there is to
+        mint the next. A lapsed session re-logs in with the jar it was built
+        with, so keeping it would keep the old cookies in use regardless.
+
+        Replaced wholesale rather than merged, which keeps the set internally
+        consistent — see _async_login for what mixed routing cookies do.
+        """
+        await self.async_close()
+        self._cookies = dict(cookies)
+        self._portal_cookies = {}
+        self._portal_base = None
+        self._minted = None
+
     async def async_close(self) -> None:
         """Release the session. detach rather than close — see JlrLogin."""
         if self._session is not None and not self._session.closed:

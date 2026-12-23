@@ -20,11 +20,15 @@ from jlr.auth import (
     JlrInvalidCode,
     JlrLogin,
     JlrLoginError,
+    JlrPasskeyRejected,
     JlrSessionExpired,
+    JlrSignInRefused,
     _callback_name,
     _pkce,
     _set,
 )
+from jlr.const import AUTHENTICATE_URL, REGISTER_PASSKEY_URL, SESSION_COOKIE
+from jlr.passkey import b64url, b64url_decode, create_credential
 
 PASSWORD = "hunter2-and-then-some"
 
@@ -289,6 +293,8 @@ class TestWhatJlrSendsBack:
         with pytest.raises(JlrLoginError) as raised:
             await login._async_authenticate({})
         assert not isinstance(raised.value, JlrSessionExpired)
+        # Its own type: after a passkey assertion this is the verdict on it.
+        assert isinstance(raised.value, JlrSignInRefused)
 
     @pytest.mark.parametrize(
         "message", ["Session has timed out", "Login session expired"]
@@ -457,3 +463,281 @@ class TestSwappingTheCodeForTokens:
             await with_calls(
                 Calls(aiohttp.ClientError("connection reset"))
             )._async_exchange("a-code")
+
+
+# ------------------------------------------------------------------ passkeys
+CHALLENGE = base64.b64encode(bytes(range(32))).decode()
+REGISTRATION_META = {
+    "_type": "WebAuthn",
+    "challenge": CHALLENGE,
+    "relyingPartyId": "identity.jaguarlandrover.com",
+    "userId": "a-user-handle",
+    "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+}
+SIGN_IN_META = {
+    "_type": "WebAuthn",
+    "_action": "webauthn_authentication",
+    "challenge": CHALLENGE,
+    "_relyingPartyId": "identity.jaguarlandrover.com",
+    "_allowCredentials": [],
+}
+PASSKEY = create_credential(REGISTRATION_META)[1]
+
+
+def webauthn_step(meta: dict, stage: str = "customer-webauthnLogin-passwordless"):
+    """A passkey prompt, as JLR's journey presents one."""
+    return {
+        "stage": stage,
+        "callbacks": [
+            {"type": "MetadataCallback", "output": [{"name": "data", "value": meta}]},
+            callback("HiddenValueCallback", "webAuthnOutcome"),
+        ],
+    }
+
+
+def outcome(step: dict) -> str:
+    return next(
+        c["input"][0]["value"]
+        for c in step["callbacks"]
+        if c["type"] == "HiddenValueCallback"
+    )
+
+
+@pytest.fixture
+async def with_passkey(hass):
+    client = JlrLogin(hass, "someone@example.com", passkey=dict(PASSKEY))
+    try:
+        yield client
+    finally:
+        await client.async_close()
+
+
+def journey(login: JlrLogin, steps: list) -> list[tuple[str, dict]]:
+    """Script the network. Returns what was posted, and where."""
+    posted: list[tuple[str, dict]] = []
+
+    async def seed() -> None:
+        return None
+
+    async def authenticate(payload: dict, url: str = AUTHENTICATE_URL) -> dict:
+        posted.append((url, payload))
+        step = steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    async def authorize(token_id: str) -> str:
+        return f"code-for-{token_id}"
+
+    async def exchange(code: str) -> dict:
+        return {"access_token": "a", "refresh_token": "b", "code": code}
+
+    login._async_seed_authorize = seed
+    login._async_authenticate = authenticate
+    login._async_authorize = authorize
+    login._async_exchange = exchange
+    return posted
+
+
+class TestTheFirstPromptWithAPasskey:
+    """_fill, when Home Assistant has a passkey of its own."""
+
+    def test_the_prompt_is_answered_with_an_assertion(self, with_passkey) -> None:
+        step = webauthn_step(SIGN_IN_META)
+        with_passkey._fill(step, PASSWORD)
+        assert outcome(step).split("::")[3] == PASSKEY["credential_id"]
+
+    def test_a_registration_prompt_in_the_sign_in_is_still_declined(
+        self, with_passkey
+    ) -> None:
+        step = webauthn_step(REGISTRATION_META)
+        with_passkey._fill(step, PASSWORD)
+        assert outcome(step) == "unsupported"
+
+    def test_without_a_passkey_the_password_journey_is_unchanged(self, login) -> None:
+        step = webauthn_step(SIGN_IN_META)
+        login._fill(step, PASSWORD)
+        assert outcome(step) == "unsupported"
+
+
+class TestSigningInWithThePasskey:
+    """async_sign_in_with_passkey: no password, no emailed code."""
+
+    async def test_the_journey_ends_in_tokens(self, with_passkey) -> None:
+        posted = journey(
+            with_passkey,
+            [
+                {"stage": "idp", "callbacks": [callback("SelectIdPCallback")]},
+                {"stage": "landing", "callbacks": [callback("ChoiceCallback")]},
+                {
+                    "stage": "login-username",
+                    "callbacks": [callback("ValidatedCreateUsernameCallback")],
+                },
+                webauthn_step(SIGN_IN_META),
+                {"tokenId": "an-am-session"},
+            ],
+        )
+        tokens = await with_passkey.async_sign_in_with_passkey()
+        assert tokens["code"] == "code-for-an-am-session"
+        # Kept because it is also the SSOSession cookie, which the owner
+        # portal needs.
+        assert with_passkey._token_id == "an-am-session"
+        assert with_passkey.session_cookies()[SESSION_COOKIE] == "an-am-session"
+        assert outcome(posted[-1][1]).startswith('{"type":"webauthn.get"')
+
+    async def test_falling_through_to_the_password_is_a_rejection(
+        self, with_passkey
+    ) -> None:
+        # Filling it in is exactly what this path exists to avoid.
+        journey(
+            with_passkey,
+            [
+                webauthn_step(SIGN_IN_META),
+                {
+                    "stage": "login-password",
+                    "callbacks": [callback("PasswordCallback")],
+                },
+            ],
+        )
+        with pytest.raises(JlrPasskeyRejected, match="password"):
+            await with_passkey.async_sign_in_with_passkey()
+
+    async def test_being_asked_for_it_twice_is_a_rejection(self, with_passkey) -> None:
+        journey(with_passkey, [webauthn_step(SIGN_IN_META)] * 2)
+        with pytest.raises(JlrPasskeyRejected, match="again"):
+            await with_passkey.async_sign_in_with_passkey()
+
+    async def test_a_refusal_after_the_assertion_is_a_rejection(
+        self, with_passkey
+    ) -> None:
+        journey(
+            with_passkey,
+            [webauthn_step(SIGN_IN_META), JlrSignInRefused("Authentication Failed")],
+        )
+        with pytest.raises(JlrPasskeyRejected):
+            await with_passkey.async_sign_in_with_passkey()
+
+    async def test_a_refusal_before_it_was_even_sent_says_nothing_about_it(
+        self, with_passkey
+    ) -> None:
+        journey(with_passkey, [JlrSignInRefused("Authentication Failed")])
+        with pytest.raises(JlrSignInRefused) as raised:
+            await with_passkey.async_sign_in_with_passkey()
+        assert not isinstance(raised.value, JlrPasskeyRejected)
+
+    async def test_an_unlisted_credential_is_a_rejection(self, with_passkey) -> None:
+        meta = {**SIGN_IN_META, "_allowCredentials": [{"id": [1, 2, 3]}]}
+        journey(with_passkey, [webauthn_step(meta)])
+        with pytest.raises(JlrPasskeyRejected, match="no longer lists"):
+            await with_passkey.async_sign_in_with_passkey()
+
+    async def test_an_unreachable_host_is_not_a_rejection(self, with_passkey) -> None:
+        # Transient: the passkey may be fine, and must not be given up on.
+        journey(with_passkey, [JlrLoginError("could not reach JLR sign-in")])
+        with pytest.raises(JlrLoginError) as raised:
+            await with_passkey.async_sign_in_with_passkey()
+        assert not isinstance(raised.value, JlrPasskeyRejected)
+
+    async def test_it_needs_a_passkey(self, login) -> None:
+        with pytest.raises(JlrLoginError, match="no passkey"):
+            await login.async_sign_in_with_passkey()
+
+    async def test_a_journey_that_never_finishes_is_reported(
+        self, with_passkey
+    ) -> None:
+        journey(
+            with_passkey,
+            [{"stage": "landing", "callbacks": [callback("ChoiceCallback")]}] * 50,
+        )
+        with pytest.raises(JlrLoginError, match="did not finish"):
+            await with_passkey.async_sign_in_with_passkey()
+
+
+class TestRegisteringThePasskey:
+    """async_register_passkey, on the session a completed sign-in left."""
+
+    async def test_it_needs_a_completed_sign_in(self, login) -> None:
+        with pytest.raises(JlrLoginError, match="sign in before"):
+            await login.async_register_passkey()
+
+    async def test_the_new_passkey_is_registered_and_returned(self, login) -> None:
+        login._token_id = "an-am-session"
+        posted = journey(
+            login,
+            [
+                webauthn_step(REGISTRATION_META, "customer-webauthnReg-usernameless"),
+                {"successUrl": "https://example.invalid/done"},
+            ],
+        )
+        record = await login.async_register_passkey()
+        # JLR's own registration journey, not the sign-in one.
+        assert {url for url, _ in posted} == {REGISTER_PASSKEY_URL}
+        sent = outcome(posted[-1][1]).split("::")
+        assert sent[0].startswith('{"type":"webauthn.create"')
+        assert sent[2] == record["credential_id"]
+        assert b64url(b64url_decode(record["credential_id"])) == sent[2]
+        assert record["user_handle"] == "a-user-handle"
+
+    async def test_the_session_cookie_is_presented(self, login) -> None:
+        # It is the journey's only proof of who is adding the passkey.
+        login._token_id = "an-am-session"
+        journey(
+            login,
+            [
+                webauthn_step(REGISTRATION_META),
+                {"tokenId": "an-upgraded-session"},
+            ],
+        )
+        await login.async_register_passkey()
+        jar = {c.key: c.value for c in login._session.cookie_jar}
+        assert jar[SESSION_COOKIE] == "an-am-session"
+        # A session the journey upgraded is the one kept from here on.
+        assert login._token_id == "an-upgraded-session"
+
+    async def test_routine_prompts_on_the_way_are_answered(self, login) -> None:
+        login._token_id = "an-am-session"
+        posted = journey(
+            login,
+            [
+                {
+                    "stage": "name",
+                    "callbacks": [
+                        callback("ChoiceCallback", value=3),
+                        callback("TextInputCallback"),
+                        callback("TextOutputCallback", value="hello"),
+                    ],
+                },
+                webauthn_step(REGISTRATION_META),
+                {"successUrl": "https://example.invalid/done"},
+            ],
+        )
+        await login.async_register_passkey()
+        # The label is what the owner sees next to it in JLR's settings.
+        assert answered(posted[1][1]) == [0, "Home Assistant", "hello"]
+
+    async def test_finishing_without_asking_for_one_is_an_error(self, login) -> None:
+        login._token_id = "an-am-session"
+        journey(login, [{"successUrl": "https://example.invalid/done"}])
+        with pytest.raises(JlrLoginError, match="without asking"):
+            await login.async_register_passkey()
+
+    async def test_being_asked_for_an_existing_passkey_is_an_error(self, login) -> None:
+        login._token_id = "an-am-session"
+        journey(login, [webauthn_step(SIGN_IN_META)])
+        with pytest.raises(JlrLoginError, match="other than a new passkey"):
+            await login.async_register_passkey()
+
+    async def test_being_asked_twice_is_an_error(self, login) -> None:
+        login._token_id = "an-am-session"
+        journey(login, [webauthn_step(REGISTRATION_META)] * 2)
+        with pytest.raises(JlrLoginError, match="other than a new passkey"):
+            await login.async_register_passkey()
+
+    async def test_a_journey_that_never_finishes_is_reported(self, login) -> None:
+        login._token_id = "an-am-session"
+        journey(
+            login,
+            [{"stage": "landing", "callbacks": [callback("ChoiceCallback")]}] * 50,
+        )
+        with pytest.raises(JlrLoginError, match="did not finish"):
+            await login.async_register_passkey()

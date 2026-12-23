@@ -37,6 +37,12 @@ EMAIL = "someone@example.com"
 PASSWORD = "hunter2-and-then-some"
 CODE = "482913"
 TOKENS = {"access_token": "an-access-token", "refresh_token": "a-refresh-token"}
+PASSKEY = {
+    "credential_id": "a-credential-id",
+    "user_handle": "a-user-handle",
+    "rp_id": "identity.jaguarlandrover.com",
+    "private_key_pem": "-----BEGIN PRIVATE KEY-----",
+}
 
 
 class FakeLogin:
@@ -44,6 +50,7 @@ class FakeLogin:
 
     begin_error: Exception | None = None
     complete_error: Exception | None = None
+    register_error: Exception | None = None
 
     def __init__(self, hass: Any, username: str) -> None:
         # Home Assistant is passed through now: the real journey creates its
@@ -60,6 +67,11 @@ class FakeLogin:
         if self.complete_error is not None:
             raise self.complete_error
         return dict(TOKENS)
+
+    async def async_register_passkey(self) -> dict[str, Any]:
+        if self.register_error is not None:
+            raise self.register_error
+        return dict(PASSKEY)
 
     def session_cookies(self) -> dict[str, str]:
         return {"iPlanetDirectoryPro": "a-forgerock-session"}
@@ -96,6 +108,7 @@ def signing_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replace the two things the flow reaches the network with."""
     monkeypatch.setattr(FakeLogin, "begin_error", None)
     monkeypatch.setattr(FakeLogin, "complete_error", None)
+    monkeypatch.setattr(FakeLogin, "register_error", None)
     monkeypatch.setattr(FakeFlowClient, "vehicles_error", None)
     monkeypatch.setattr(f"{FLOW}.JlrLogin", FakeLogin)
     monkeypatch.setattr(f"{FLOW}.JlrClient", FakeFlowClient)
@@ -113,6 +126,15 @@ async def credentials(hass: HomeAssistant, flow_id: str) -> dict[str, Any]:
     )
 
 
+async def submit_code(
+    hass: HomeAssistant, flow_id: str, code: str = CODE, *, passkey: bool = False
+) -> dict[str, Any]:
+    """The code, then the passkey question a good code leads to."""
+    result = await hass.config_entries.flow.async_configure(flow_id, {"code": code})
+    assert result["step_id"] == "passkey"
+    return await hass.config_entries.flow.async_configure(flow_id, {"passkey": passkey})
+
+
 class TestSigningIn:
     async def test_the_form_comes_up(self, hass: HomeAssistant) -> None:
         result = await start(hass)
@@ -128,9 +150,7 @@ class TestSigningIn:
 
     async def test_the_code_creates_the_entry(self, hass: HomeAssistant) -> None:
         result = await credentials(hass, (await start(hass))["flow_id"])
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": CODE}
-        )
+        result = await submit_code(hass, result["flow_id"])
         assert result["type"] is FlowResultType.CREATE_ENTRY
         assert result["data"]["username"] == EMAIL
         assert result["data"]["refresh_token"] == TOKENS["refresh_token"]
@@ -141,9 +161,7 @@ class TestSigningIn:
         # headless can mint another one — so losing it here costs the user an
         # emailed code to get back.
         result = await credentials(hass, (await start(hass))["flow_id"])
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": CODE}
-        )
+        result = await submit_code(hass, result["flow_id"])
         assert result["data"]["sso_cookies"] == {
             "iPlanetDirectoryPro": "a-forgerock-session"
         }
@@ -153,9 +171,7 @@ class TestSigningIn:
     ) -> None:
         # It is pasted out of an email.
         result = await credentials(hass, (await start(hass))["flow_id"])
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": f"  {CODE} "}
-        )
+        result = await submit_code(hass, result["flow_id"], f"  {CODE} ")
         assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
@@ -229,9 +245,7 @@ class TestWhenItGoesWrong:
         assert result["errors"] == {"base": "invalid_code"}
 
         monkeypatch.setattr(FakeLogin, "complete_error", None)
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": CODE}
-        )
+        result = await submit_code(hass, result["flow_id"])
         assert result["type"] is FlowResultType.CREATE_ENTRY
 
     async def test_a_dead_journey_sends_them_back_to_the_start(
@@ -322,9 +336,7 @@ class TestSigningInAgain:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"password": PASSWORD}
         )
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": CODE}
-        )
+        result = await submit_code(hass, result["flow_id"])
 
         assert result["type"] is FlowResultType.ABORT
         assert result["reason"] == "reauth_successful"
@@ -340,9 +352,7 @@ class TestSigningInAgain:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"password": PASSWORD}
         )
-        await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": CODE}
-        )
+        await submit_code(hass, result["flow_id"])
         assert existing.data["device_id"] == "an-existing-device-id"
 
     async def test_reauth_with_a_bad_password_stays_on_its_own_step(
@@ -378,9 +388,7 @@ class TestSigningInAgain:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"password": PASSWORD}
         )
-        result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"code": CODE}
-        )
+        result = await submit_code(hass, result["flow_id"])
         assert result["type"] is FlowResultType.ABORT
         assert existing.data["sso_cookies"] == {
             "iPlanetDirectoryPro": "a-forgerock-session"
@@ -569,3 +577,170 @@ class TestHowTheSignInPromptIsActuallyRaised:
         await hass.async_block_till_done()
 
         assert len(hass.config_entries.flow.async_progress_by_handler(DOMAIN)) == 1
+
+
+class TestThePasskey:
+    """Home Assistant's own passkey, offered once the emailed code has worked.
+
+    It is what spares the user the next emailed code, so it is on by default —
+    and it is a convenience on top of a sign-in that has already succeeded, so
+    nothing about it may cost that sign-in.
+    """
+
+    async def at_the_question(self, hass: HomeAssistant) -> dict[str, Any]:
+        result = await credentials(hass, (await start(hass))["flow_id"])
+        return await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"code": CODE}
+        )
+
+    async def test_it_is_asked_after_a_good_code_and_defaults_to_yes(
+        self, hass: HomeAssistant
+    ) -> None:
+        result = await self.at_the_question(hass)
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "passkey"
+        assert result["data_schema"]({}) == {"passkey": True}
+
+    async def test_saying_yes_keeps_the_passkey_with_the_entry(
+        self, hass: HomeAssistant
+    ) -> None:
+        result = await credentials(hass, (await start(hass))["flow_id"])
+        result = await submit_code(hass, result["flow_id"], passkey=True)
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert result["data"]["passkey"] == PASSKEY
+
+    async def test_saying_no_keeps_none(self, hass: HomeAssistant) -> None:
+        result = await credentials(hass, (await start(hass))["flow_id"])
+        result = await submit_code(hass, result["flow_id"], passkey=False)
+        assert "passkey" not in result["data"]
+
+    @pytest.mark.parametrize(
+        "error",
+        [JlrLoginError("JLR asked for something else"), RuntimeError("surprise")],
+    )
+    async def test_a_failed_registration_still_finishes_the_setup(
+        self,
+        hass: HomeAssistant,
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception,
+    ) -> None:
+        # The emailed code has already been spent; losing the whole setup over
+        # a convenience would make the user fetch another one for nothing.
+        monkeypatch.setattr(FakeLogin, "register_error", error)
+        result = await credentials(hass, (await start(hass))["flow_id"])
+        result = await submit_code(hass, result["flow_id"], passkey=True)
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert "passkey" not in result["data"]
+
+    async def test_the_session_is_held_open_for_it_and_closed_after(
+        self, hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Registration runs on the session the sign-in established, so it
+        # must still be open when the question is answered.
+        made: list[FakeLogin] = []
+
+        class Remembered(FakeLogin):
+            def __init__(self, hass: Any, username: str) -> None:
+                super().__init__(hass, username)
+                made.append(self)
+
+        monkeypatch.setattr(f"{FLOW}.JlrLogin", Remembered)
+        await self.at_the_question(hass)
+        assert not made[-1].closed
+        flow_id = hass.config_entries.flow.async_progress()[0]["flow_id"]
+        await hass.config_entries.flow.async_configure(flow_id, {"passkey": True})
+        assert made[-1].closed
+
+    async def test_an_api_that_refuses_the_token_is_found_before_it_is_asked(
+        self, hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Otherwise a passkey would be registered for a setup that then fails,
+        # leaving a credential on the account that nothing holds.
+        monkeypatch.setattr(
+            FakeFlowClient, "vehicles_error", RuntimeError("the API said no")
+        )
+        result = await self.at_the_question(hass)
+        assert result["step_id"] == "user"
+        assert result["errors"] == {"base": "api_rejected"}
+
+    async def test_an_answer_with_no_sign_in_behind_it_starts_again(
+        self, hass: HomeAssistant
+    ) -> None:
+        result = await self.at_the_question(hass)
+        flow = hass.config_entries.flow._progress[result["flow_id"]]
+        flow._client = None
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"passkey": True}
+        )
+        assert result["step_id"] == "user"
+        assert result["errors"] == {"base": "session_expired"}
+
+    async def test_a_journey_gone_before_the_answer_carries_on_without_one(
+        self, hass: HomeAssistant
+    ) -> None:
+        result = await self.at_the_question(hass)
+        flow = hass.config_entries.flow._progress[result["flow_id"]]
+        await flow._async_discard_login()
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"passkey": True}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        assert "passkey" not in result["data"]
+
+
+class TestThePasskeyOnSigningInAgain:
+    @pytest.fixture
+    def existing(self, hass: HomeAssistant) -> MockConfigEntry:
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={
+                "username": EMAIL,
+                "device_id": "an-existing-device-id",
+                "refresh_token": "a-spent-token",
+                "passkey": {**PASSKEY, "credential_id": "an-older-credential"},
+            },
+            unique_id="user-01H8XK4Q2N",
+        )
+        entry.add_to_hass(hass)
+        return entry
+
+    async def sign_in_again(
+        self, hass: HomeAssistant, entry: MockConfigEntry, passkey: bool
+    ) -> dict[str, Any]:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={
+                "source": config_entries.SOURCE_REAUTH,
+                "entry_id": entry.entry_id,
+            },
+            data=dict(entry.data),
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"password": PASSWORD}
+        )
+        return await submit_code(hass, result["flow_id"], passkey=passkey)
+
+    async def test_a_new_passkey_replaces_the_old_one(
+        self, hass: HomeAssistant, existing: MockConfigEntry
+    ) -> None:
+        # Reauth only happens when the stored one stopped working.
+        await self.sign_in_again(hass, existing, passkey=True)
+        assert existing.data["passkey"] == PASSKEY
+
+    async def test_saying_no_removes_the_old_one_too(
+        self, hass: HomeAssistant, existing: MockConfigEntry
+    ) -> None:
+        await self.sign_in_again(hass, existing, passkey=False)
+        assert "passkey" not in existing.data
+
+    async def test_a_failed_registration_leaves_the_old_one_alone(
+        self,
+        hass: HomeAssistant,
+        existing: MockConfigEntry,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # It may still work — reconfigure is run on healthy entries too — and
+        # if it does not, JLR refusing it costs one attempt per load at most.
+        monkeypatch.setattr(FakeLogin, "register_error", JlrLoginError("nope"))
+        await self.sign_in_again(hass, existing, passkey=True)
+        assert existing.data["passkey"]["credential_id"] == "an-older-credential"

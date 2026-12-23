@@ -51,6 +51,24 @@ class TestNothingIdentifyingGetsOut:
     ) -> None:
         assert secret not in await dump(hass, entry)
 
+    async def test_home_assistants_passkey_is_not_in_it(
+        self, hass: HomeAssistant, entry: MockConfigEntry, loaded: Doubles
+    ) -> None:
+        # It signs in to the account without a password or a code.
+        hass.config_entries.async_update_entry(
+            entry,
+            data={
+                **entry.data,
+                "passkey": {
+                    "credential_id": "a-credential-id-nobody-may-see",
+                    "private_key_pem": "-----BEGIN PRIVATE KEY----- secret",
+                },
+            },
+        )
+        downloaded = await dump(hass, entry)
+        assert "a-credential-id-nobody-may-see" not in downloaded
+        assert "PRIVATE KEY" not in downloaded
+
     async def test_the_vin_is_not_a_key_either(
         self, hass: HomeAssistant, entry: MockConfigEntry, loaded: Doubles
     ) -> None:

@@ -62,6 +62,17 @@ class TestSensitiveKeys:
         )
         assert all(value == REDACTED for value in scrubbed.values())
 
+    def test_redacts_home_assistants_passkey_whole(self) -> None:
+        # It signs in to the account with nothing else; any part of it in a
+        # public issue is the account.
+        scrubbed = scrub(
+            {
+                "passkey": {"credential_id": "c", "private_key_pem": "k"},
+                "private_key": "k",
+            }
+        )
+        assert all(value == REDACTED for value in scrubbed.values())
+
     def test_leaves_ordinary_telemetry_alone(self) -> None:
         # A substring rule would redact IS_DRIVING because it contains "VIN".
         payload = {

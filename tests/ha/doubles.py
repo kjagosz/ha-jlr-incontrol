@@ -72,6 +72,16 @@ class FakeClient:
         self.refresh_token = kwargs.get("refresh_token") or "a-refresh-token"
         self.vehicles: list[dict[str, Any]] = [{"vin": KEPT, "role": "Owner"}]
         self.connect_error: Exception | None = None
+        self.on_tokens = kwargs.get("on_tokens")
+        # Whether new tokens cure connect_error, as a real sign-in would.
+        self.tokens_cure = True
+
+    def apply_tokens(self, tokens: dict[str, Any]) -> None:
+        self.refresh_token = tokens.get("refresh_token", self.refresh_token)
+        if self.tokens_cure:
+            self.connect_error = None
+        if self.on_tokens is not None:
+            self.on_tokens()
 
     async def async_connect(self) -> None:
         if self.connect_error is not None:
@@ -153,6 +163,13 @@ class FakePortal:
             },
             {"position": {"latitude": 51.5074, "longitude": -0.1278}},
         ]
+
+        self.adopted: dict[str, str] | None = None
+
+    async def async_adopt_identity(self, cookies: dict[str, str]) -> None:
+        # A fresh identity session opens the portal again.
+        self.adopted = dict(cookies)
+        self.error = None
 
     async def async_get_vehicles(self) -> dict[str, dict[str, Any]]:
         if self.error is not None:

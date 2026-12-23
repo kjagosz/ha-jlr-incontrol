@@ -18,6 +18,7 @@ except ImportError:
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
     SOURCE_RECONFIGURE,
+    ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
@@ -34,6 +35,7 @@ from .api import JlrClient, JlrConnectionError
 from .auth import JlrInvalidCode, JlrLogin, JlrLoginError, JlrSessionExpired
 from .const import (
     CONF_DEVICE_ID,
+    CONF_PASSKEY,
     CONF_PASSWORD,
     CONF_REFRESH_TOKEN,
     CONF_SSO_COOKIES,
@@ -53,6 +55,7 @@ from .const import (
     UNSETTLED_MINUTES_CHOICES,
     UNSETTLED_MINUTES_DEFAULT,
 )
+from .passkey import PasskeyRecord
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,6 +69,10 @@ STEP_USER_SCHEMA = vol.Schema(
 STEP_REAUTH_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): str})
 
 STEP_CODE_SCHEMA = vol.Schema({vol.Required("code"): str})
+
+# On by default: it is what spares the user the next emailed code, and the
+# key it creates belongs to this Home Assistant alone.
+STEP_PASSKEY_SCHEMA = vol.Schema({vol.Required(CONF_PASSKEY, default=True): bool})
 
 
 def _unit_selector(translation_key: str, values: list[str]) -> SelectSelector:
@@ -138,6 +145,9 @@ class JlrConfigFlow(ConfigFlow, domain=DOMAIN):
         """Set up the transient state that spans the sign-in steps."""
         self._login: JlrLogin | None = None
         self._username: str | None = None
+        # What the code step verified, held while the passkey step is asked.
+        self._client: JlrClient | None = None
+        self._device_id: str | None = None
 
     async def _async_start_login(self, username: str, password: str) -> dict[str, str]:
         """Run the journey up to the emailed code. Returns form errors, if any."""
@@ -240,7 +250,7 @@ class JlrConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self._async_discard_login()
                 return self._async_restart_form("cannot_connect")
             else:
-                return await self._async_finish(tokens)
+                return await self._async_verify(tokens)
 
         return self.async_show_form(
             step_id="code",
@@ -249,23 +259,25 @@ class JlrConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders={"email": self._username or ""},
         )
 
-    async def _async_finish(self, tokens: dict[str, Any]) -> ConfigFlowResult:
-        """Verify the new tokens against the API, then write the entry."""
+    def _existing_entry(self) -> ConfigEntry | None:
+        """The entry being signed in again, or None for a brand-new setup."""
+        if self.source not in (SOURCE_REAUTH, SOURCE_RECONFIGURE):
+            return None
+        return self.hass.config_entries.async_get_entry(self.context["entry_id"])
+
+    async def _async_verify(self, tokens: dict[str, Any]) -> ConfigFlowResult:
+        """Verify the new tokens against the API, then offer the passkey.
+
+        Verified before the passkey question rather than after: a passkey
+        registered for a sign-in that then fails here would be a credential on
+        the account that nothing holds.
+        """
         assert self._username is not None
-        # Harvest the ForgeRock session before the journey is closed: the owner
-        # portal — the only remaining source of location and the real vehicle
-        # names — authenticates against that session, and nothing headless can
-        # mint another one.
-        sso_cookies = self._login.session_cookies() if self._login else {}
         # Reauth and reconfigure both sign an existing entry in again; only a
         # brand-new setup creates one. Updating in place matters — deleting and
         # re-adding would take every entity id, and with them every automation
         # and dashboard card pointing at this car.
-        existing = (
-            self.hass.config_entries.async_get_entry(self.context["entry_id"])
-            if self.source in (SOURCE_REAUTH, SOURCE_RECONFIGURE)
-            else None
-        )
+        existing = self._existing_entry()
         device_id = (existing.data.get(CONF_DEVICE_ID) if existing else None) or str(
             uuid.uuid4()
         )
@@ -287,25 +299,103 @@ class JlrConfigFlow(ConfigFlow, domain=DOMAIN):
             # "the API rejected the token" here sends people hunting a JLR-side
             # problem when the fault is between them and JLR (#10).
             _LOGGER.error("JLR signed us in, but the API is unreachable: %s", err)
+            await self._async_discard_login()
             return self._async_restart_form("cannot_reach_api")
         except Exception:  # noqa: BLE001 - any failure here means unusable tokens
             _LOGGER.exception("JLR signed us in, but the API rejected the token")
-            return self._async_restart_form("api_rejected")
-        finally:
             await self._async_discard_login()
+            return self._async_restart_form("api_rejected")
 
-        data = {
+        self._client = client
+        self._device_id = device_id
+        return await self.async_step_passkey()
+
+    async def async_step_passkey(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Offer Home Assistant a passkey of its own, then write the entry.
+
+        The journey is kept open until this is answered: registering a passkey
+        needs the session the sign-in just established, and nothing else can
+        vouch for who is adding it.
+        """
+        if user_input is None:
+            return self.async_show_form(
+                step_id="passkey",
+                data_schema=STEP_PASSKEY_SCHEMA,
+                description_placeholders={"email": self._username or ""},
+            )
+        if self._client is None:
+            # Resumed with nothing behind it; the sign-in has to happen again.
+            await self._async_discard_login()
+            return self._async_restart_form("session_expired")
+
+        passkey: PasskeyRecord | None = None
+        if user_input.get(CONF_PASSKEY):
+            passkey = await self._async_register_passkey()
+        # Harvested after the registration rather than before: the journey
+        # runs on the same session and may well hand back fresher cookies.
+        sso_cookies = self._login.session_cookies() if self._login else {}
+        await self._async_discard_login()
+        return await self._async_write_entry(
+            sso_cookies, passkey, declined=not user_input.get(CONF_PASSKEY)
+        )
+
+    async def _async_register_passkey(self) -> PasskeyRecord | None:
+        """Register the passkey, or explain why not. Never fails the setup.
+
+        Signing in worked and the tokens are good; a passkey is a convenience
+        on top. Losing the whole setup — and the emailed code it cost — over a
+        convenience would be the wrong trade.
+        """
+        if self._login is None:
+            _LOGGER.warning(
+                "the sign-in session was gone before the passkey could be "
+                "registered; continuing without one"
+            )
+            return None
+        try:
+            return await self._login.async_register_passkey()
+        except JlrLoginError as err:
+            _LOGGER.warning(
+                "could not register a passkey for Home Assistant, so the next "
+                "expired sign-in will need an emailed code again: %s",
+                err,
+            )
+        except Exception:  # noqa: BLE001 - a convenience must not break setup
+            _LOGGER.exception("unexpected failure registering a passkey")
+        return None
+
+    async def _async_write_entry(
+        self,
+        sso_cookies: dict[str, str],
+        passkey: PasskeyRecord | None,
+        *,
+        declined: bool,
+    ) -> ConfigFlowResult:
+        """Create the entry, or update the one being signed in again."""
+        assert self._username is not None and self._client is not None
+        client = self._client
+        data: dict[str, Any] = {
             CONF_USERNAME: self._username,
-            CONF_DEVICE_ID: device_id,
+            CONF_DEVICE_ID: self._device_id,
             CONF_USER_ID: client.user_id,
             CONF_REFRESH_TOKEN: client.refresh_token,
+            # Harvested from the journey: the owner portal — the only remaining
+            # source of location and the real vehicle names — authenticates
+            # against that session, and nothing else can mint one.
             CONF_SSO_COOKIES: sso_cookies,
         }
+        if passkey is not None:
+            data[CONF_PASSKEY] = dict(passkey)
+        existing = self._existing_entry()
         if existing is not None:
             # Keep the device id and anything else already configured.
-            return self.async_update_reload_and_abort(
-                existing, data={**existing.data, **data}
-            )
+            merged = {**existing.data, **data}
+            if declined:
+                # Saying no is saying no to the one already stored as well.
+                merged.pop(CONF_PASSKEY, None)
+            return self.async_update_reload_and_abort(existing, data=merged)
         await self.async_set_unique_id(client.user_id or self._username)
         self._abort_if_unique_id_configured()
         return self.async_create_entry(title=self._username, data=data)

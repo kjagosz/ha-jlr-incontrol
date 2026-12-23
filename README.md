@@ -113,6 +113,10 @@ folder and restart.
    **Jaguar Land Rover InControl**.
 2. Enter your InControl email and password.
 3. Enter the verification code JLR emails you. It expires quickly, so have your inbox open.
+4. Choose whether Home Assistant may add a passkey of its own to your account (on by default).
+   With it, Home Assistant signs itself back in when the saved sign-in expires, without your
+   password or another emailed code. It shows up in your JLR account's sign-in settings, where
+   you can remove it.
 
 Each vehicle appears as a device with its own sensors.
 
@@ -150,7 +154,9 @@ close and no server of ours holding anything.
 
 Your InControl account itself is untouched. If you want to revoke this integration's access at
 JLR's end rather than just locally, change your InControl password; that invalidates the stored
-token.
+token. If you let Home Assistant create a passkey, also remove it from your JLR
+account's sign-in settings: a password change does not necessarily revoke a passkey, and the
+private key half of it was only ever in this config entry.
 
 To remove **one car** but keep the rest, delete it from your InControl account and it will
 disappear here within fifteen minutes, cached details included. You can also delete its device
@@ -159,9 +165,9 @@ directly, which Home Assistant allows once the account genuinely no longer lists
 ## How it works
 
 Sign-in uses the same OpenID Connect flow as JLR's own app, which finishes with a verification code
-emailed to you. Only a renewable token, a session, your device id and your user id are stored in
-your own Home Assistant config entry — your password is not kept, and none of it goes anywhere
-else.
+emailed to you. Only a renewable token, a session, your device id, your user id and — if you
+allowed it — Home Assistant's own passkey are stored in your own Home Assistant config entry. Your
+password is not kept, and none of it goes anywhere else.
 
 **Vehicle status is pushed, not polled.** The integration holds open the same real-time telemetry
 connection JLR's app uses and subscribes to each vehicle on the account. A car's full status
@@ -188,8 +194,9 @@ Worth knowing:
 - **Preconditioning time remaining** is a point-in-time value, not a live countdown — the car
   reports it once when preconditioning starts and it then sits still rather than ticking down.
   For a countdown that actually counts, see [docs/RECIPES.md](docs/RECIPES.md).
-- Sign-in sessions eventually expire. When that happens Home Assistant will ask you to sign in
-  again, with a fresh emailed code.
+- Sign-in sessions eventually expire. With Home Assistant's passkey it signs itself back in (at
+  most once every ten minutes); without one, or if JLR refuse it, Home Assistant asks you to sign
+  in again, with a fresh emailed code.
 
 ## What people use it for
 

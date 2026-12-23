@@ -32,6 +32,7 @@ from .api import (
     brand_from_vin,
     identity_fields,
 )
+from .auth import JlrLogin, JlrLoginError, JlrPasskeyRejected
 from .const import (
     ATTRIBUTES_RETRY,
     ATTRIBUTES_TTL,
@@ -40,6 +41,7 @@ from .const import (
     CONF_DECAYED_SINCE,
     CONF_DEVICE_ID,
     CONF_LAST_CHANGED,
+    CONF_PASSKEY,
     CONF_PASSWORD,
     CONF_PORTAL_BASE,
     CONF_PORTAL_COOKIES,
@@ -54,6 +56,7 @@ from .const import (
     DOMAIN,
     ISSUE_PORTAL_SIGNED_OUT,
     OPT_UNSETTLED_MINUTES,
+    PASSKEY_SIGN_IN_FLOOR,
     PORTAL_FORCE_FLOOR,
     PORTAL_INTERVAL,
     PORTAL_KEEPALIVE_INTERVAL,
@@ -69,6 +72,7 @@ from .const import (
     VOLATILE_STATUS_KEYS,
     VOLATILE_STATUS_KEYS_1_7,
 )
+from .passkey import record_from
 from .portal import JlrPortal, JlrPortalAuthError, JlrPortalError
 from .redact import scrub, vehicle_label
 from .telemetry import JlrTelemetry
@@ -252,6 +256,18 @@ class JlrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The shape of each car's portal trail as last read, for diagnostics.
         # Kept apart from the position, which a pushed fix replaces whole.
         self._trail: dict[str, dict[str, Any]] = {}
+
+        # Silent sign-ins with Home Assistant's own passkey. One at a time —
+        # the token and the portal can both notice a dead session at once —
+        # and no more often than the floor, whatever is asking.
+        self._passkey_lock = asyncio.Lock()
+        self._passkey_tried_at: datetime | None = None
+        # A sign-in that succeeded and that a second caller, arriving inside
+        # the floor about the same dead session, may still count as its own.
+        self._passkey_unclaimed = False
+        # JLR said no to the passkey itself. Asking again cannot change that;
+        # only an interactive sign-in can, and that reloads the entry.
+        self._passkey_rejected = False
         self.telemetry = JlrTelemetry(
             async_get_clientsession(hass),
             self.client,
@@ -441,7 +457,7 @@ class JlrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # waiting for the next half-hourly read to notice, and stop
             # touching — repeating a login chain that cannot succeed would be
             # both useless and rude.
-            self._async_portal_signed_out(dt_util.utcnow(), err)
+            await self._async_portal_lost(dt_util.utcnow(), err)
         except JlrPortalError as err:
             _LOGGER.debug("portal keep-alive failed: %s", err)
         except Exception:  # noqa: BLE001 - a timer callback must never raise
@@ -462,7 +478,16 @@ class JlrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ----------------------------------------------------------- housekeeping
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self._async_housekeeping()
+            try:
+                return await self._async_housekeeping()
+            except JlrAuthError as err:
+                if not await self._async_passkey_sign_in(
+                    f"the Jaguar Land Rover sign-in expired ({err})"
+                ):
+                    raise
+                # Signed back in. One more go with the new tokens, and only
+                # one: a second refusal is not something another sign-in fixes.
+                return await self._async_housekeeping()
         except JlrAuthError as err:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN,
@@ -687,7 +712,7 @@ class JlrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # over a portal that had been working for an hour.
             self._async_clear_signed_out_issue()
         except JlrPortalAuthError as err:
-            self._async_portal_signed_out(now, err)
+            await self._async_portal_lost(now, err)
         except JlrPortalError as err:
             _LOGGER.debug("owner portal unavailable: %s", err)
         except Exception:  # noqa: BLE001 - the portal must never break setup
@@ -703,6 +728,92 @@ class JlrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._trail.get(vin) != trail:
             _LOGGER.debug("%s portal trail: %s", vehicle_label(vin), scrub(trail))
         self._trail[vin] = trail
+
+    async def _async_portal_lost(self, now: Any, err: Exception) -> None:
+        """The identity session stopped opening the portal. Mend it if we can.
+
+        With a passkey the integration can sign itself back in and take the
+        new identity session, and the next read mints a portal session from
+        it. Without one — or if JLR refuse it — only the user can, which is
+        what the sign-in prompt is for.
+        """
+        if await self._async_passkey_sign_in(str(err)):
+            # Due now: the keep-alive has nothing to keep warm until a read
+            # mints the new portal session, and it skips until one has.
+            self._portal_due = None
+            return
+        self._async_portal_signed_out(now, err)
+
+    async def _async_passkey_sign_in(self, why: str) -> bool:
+        """Sign in again with Home Assistant's own passkey. True if it worked.
+
+        The new tokens and identity session are adopted and persisted exactly
+        as an interactive sign-in would leave them, so nothing downstream can
+        tell the difference — except that nobody had to fetch an emailed code.
+        """
+        record = record_from(self.entry.data.get(CONF_PASSKEY))
+        if record is None or self._passkey_rejected:
+            return False
+        async with self._passkey_lock:
+            now = dt_util.utcnow()
+            if (
+                self._passkey_tried_at is not None
+                and now - self._passkey_tried_at < PASSKEY_SIGN_IN_FLOOR
+            ):
+                # Already tried in this window. If that worked and nobody else
+                # has leaned on it yet, it was very likely about the same dead
+                # session; otherwise this is a fresh failure the last sign-in
+                # did not cure, and another journey now would not either.
+                claimed, self._passkey_unclaimed = self._passkey_unclaimed, False
+                if not claimed:
+                    _LOGGER.debug(
+                        "passkey sign-in attempted %s ago; not trying again yet",
+                        now - self._passkey_tried_at,
+                    )
+                return claimed
+            self._passkey_tried_at = now
+            self._passkey_unclaimed = False
+            login = JlrLogin(self.hass, self.entry.data[CONF_USERNAME], passkey=record)
+            try:
+                tokens = await login.async_sign_in_with_passkey()
+                cookies = login.session_cookies()
+            except JlrPasskeyRejected as err:
+                self._passkey_rejected = True
+                _LOGGER.warning(
+                    "%s, and Jaguar Land Rover would not accept Home Assistant's "
+                    "passkey (%s); signing in again will need an emailed code",
+                    why,
+                    err,
+                )
+                return False
+            except JlrLoginError as err:
+                _LOGGER.warning(
+                    "%s, and signing back in with Home Assistant's passkey "
+                    "failed (%s); it will be tried again in %s",
+                    why,
+                    err,
+                    PASSKEY_SIGN_IN_FLOOR,
+                )
+                return False
+            except Exception:  # noqa: BLE001 - must fall back, never crash
+                _LOGGER.exception("unexpected failure signing in with the passkey")
+                return False
+            finally:
+                await login.async_close()
+
+            # apply_tokens persists the rotated refresh token through _persist.
+            self.client.apply_tokens(tokens)
+            await self.portal.async_adopt_identity(cookies)
+            self._portal_signed_out = None
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, CONF_SSO_COOKIES: cookies}
+            )
+            self._passkey_unclaimed = True
+            # Withdraw a sign-in prompt an earlier failure left open: it would
+            # now cost somebody an emailed code to fix nothing.
+            self._async_clear_signed_out_issue()
+            _LOGGER.info("%s; signed back in with Home Assistant's passkey", why)
+            return True
 
     def _async_portal_signed_out(self, now: Any, err: Exception) -> None:
         """Back off and tell the user: nothing headless can renew this."""

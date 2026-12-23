@@ -44,6 +44,10 @@ _SENSITIVE_FRAGMENTS = (
     "AUTHORIZATION",
     "SECRET",
     "EMAIL",
+    # Home Assistant's own passkey signs in to the account with nothing else,
+    # so every part of it is a credential, the private key most of all.
+    "PASSKEY",
+    "PRIVATEKEY",
 )
 
 # A VIN is exactly 17 characters and never uses I, O or Q — they are excluded

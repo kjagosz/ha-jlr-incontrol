@@ -10,9 +10,14 @@ needed at setup, or if the refresh token dies.
 The journey is a callback chain: POST an empty body, get back a list of
 callbacks to fill in, POST it back, repeat. Rather than hard-coding the exact
 sequence, ``_fill`` answers whatever callbacks it recognises and the loop runs
-until the journey asks for the emailed code. A journey that differs (a
-registered passkey, say) fails with a clear error instead of silently filling
-the wrong field.
+until the journey asks for the emailed code. A journey that differs fails with
+a clear error instead of silently filling the wrong field.
+
+The journey offers a passkey before the password. Without one of our own that
+prompt is declined; with the passkey Home Assistant registers for itself (see
+passkey.py) it is answered, and the journey returns a session at once — which
+is what lets the integration sign itself back in when the refresh token or the
+portal's identity session dies.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from yarl import URL
 
 from .const import (
     ACCESS_TOKEN_URL,
@@ -39,8 +45,17 @@ from .const import (
     IAM_SCOPES,
     IDENTITY_HOST,
     ONE_SHOT_COOKIES,
+    REGISTER_PASSKEY_URL,
     SESSION_COOKIE,
     USER_AGENT,
+)
+from .passkey import (
+    PasskeyNotAllowed,
+    PasskeyRecord,
+    create_credential,
+    get_assertion,
+    is_registration,
+    webauthn_metadata,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,6 +72,24 @@ class JlrInvalidCode(JlrLoginError):
     """Raised when the emailed verification code is rejected.
 
     Recoverable: the journey is still alive, so the user can retype the code.
+    """
+
+
+class JlrSignInRefused(JlrLoginError):
+    """Raised when JLR answer a journey step with a flat refusal (401).
+
+    Separate from the network failures that share JlrLoginError, because after
+    a passkey assertion a refusal is a verdict on the passkey, while an
+    unreachable host says nothing about it.
+    """
+
+
+class JlrPasskeyRejected(JlrLoginError):
+    """Raised when JLR will not sign in with the stored passkey.
+
+    Not transient: the journey fell through to the password, asked for the
+    passkey again, or does not list ours any more. Only an interactive sign-in
+    can recover, so callers stop trying and fall back to asking the user.
     """
 
 
@@ -86,7 +119,12 @@ class JlrLogin:
     abandoned.
     """
 
-    def __init__(self, hass: HomeAssistant, username: str) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        username: str,
+        passkey: PasskeyRecord | None = None,
+    ) -> None:
         # A private session with its own cookie jar — the journey pins server
         # affinity across several cookies and must not pollute, or be
         # disturbed by, the jar the rest of Home Assistant shares.
@@ -107,6 +145,10 @@ class JlrLogin:
         # The AM session id the journey ends with. Captured because it is also
         # the value of the SSOSession cookie — see session_cookies.
         self._token_id: str | None = None
+        # Home Assistant's own passkey, if it has one: the passkey prompt is
+        # answered with it instead of declined.
+        self._passkey = passkey
+        self._passkey_sent = False
 
     def session_cookies(self) -> dict[str, str]:
         """The ForgeRock session cookies this journey established.
@@ -221,6 +263,140 @@ class JlrLogin:
         auth_code = await self._async_authorize(token_id)
         return await self._async_exchange(auth_code)
 
+    # ------------------------------------------------------------------ passkey
+    async def async_sign_in_with_passkey(self) -> dict[str, Any]:
+        """Sign in with the stored passkey alone and return a token set.
+
+        No password and no emailed code: JLR's journey accepts an assertion at
+        its first prompt and returns a session straight away. Anything else it
+        does — falling through to the password, asking for the passkey again —
+        means it will not take ours, and that is reported as
+        JlrPasskeyRejected so the caller asks the user instead of retrying.
+        """
+        if self._passkey is None:
+            raise JlrLoginError("there is no passkey to sign in with")
+        await self._async_seed_authorize()
+
+        payload: dict[str, Any] = {}
+        for _ in range(AUTH_MAX_STEPS):
+            try:
+                data = await self._async_authenticate(payload)
+            except JlrSignInRefused as err:
+                if self._passkey_sent:
+                    raise JlrPasskeyRejected(
+                        f"JLR refused the Home Assistant passkey: {err}"
+                    ) from err
+                raise
+            _LOGGER.debug(
+                "passkey sign-in stage %s: %s",
+                data.get("stage") or "-",
+                [c.get("type") for c in data.get("callbacks", [])],
+            )
+            token_id = data.get("tokenId")
+            if token_id:
+                self._token_id = token_id
+                auth_code = await self._async_authorize(token_id)
+                return await self._async_exchange(auth_code)
+            if any(
+                c.get("type") == "PasswordCallback" for c in data.get("callbacks", [])
+            ):
+                # Where a declined or failed assertion lands. Filling it in is
+                # exactly what this path exists to avoid.
+                raise JlrPasskeyRejected(
+                    f"JLR asked for a password at sign-in step '{self._stage}' "
+                    "instead of accepting the Home Assistant passkey"
+                )
+            if webauthn_metadata(data) is not None and self._passkey_sent:
+                raise JlrPasskeyRejected(
+                    "JLR asked for the passkey again after it was sent"
+                )
+            self._fill(data, "")
+            payload = data
+        raise JlrLoginError(
+            f"the JLR passkey sign-in did not finish (stopped at '{self._stage}')"
+        )
+
+    async def async_register_passkey(self) -> PasskeyRecord:
+        """Add a new Home Assistant passkey to the account, on this session.
+
+        JLR's "register-webauthn-device" journey, run with the cookie jar a
+        completed sign-in left behind: the session is what proves who is
+        adding the passkey, so it asks for nothing but the credential itself.
+        Must follow a successful ``async_complete``.
+        """
+        if self._token_id is None:
+            raise JlrLoginError("sign in before registering a passkey")
+        # The session cookie is the journey's only proof of who we are. The
+        # jar should already hold it; making sure costs nothing, and a jar
+        # that missed the Set-Cookie would otherwise start a fresh login.
+        if not any(c.key == SESSION_COOKIE for c in self._session.cookie_jar):
+            self._session.cookie_jar.update_cookies(
+                {SESSION_COOKIE: self._token_id}, response_url=URL(IDENTITY_HOST)
+            )
+
+        record: PasskeyRecord | None = None
+        payload: dict[str, Any] = {}
+        for _ in range(AUTH_MAX_STEPS):
+            data = await self._async_authenticate(payload, url=REGISTER_PASSKEY_URL)
+            _LOGGER.debug(
+                "passkey registration stage %s: %s",
+                data.get("stage") or "-",
+                [c.get("type") for c in data.get("callbacks", [])],
+            )
+            if data.get("tokenId") or data.get("successUrl"):
+                if record is None:
+                    raise JlrLoginError(
+                        "JLR's passkey registration finished without asking "
+                        "for a passkey"
+                    )
+                # The session may have been upgraded by the journey; the jar
+                # holds whatever came back, and the id travels with it.
+                self._token_id = data.get("tokenId") or self._token_id
+                return record
+            meta = webauthn_metadata(data)
+            if meta is not None:
+                if record is not None or not is_registration(meta):
+                    raise JlrLoginError(
+                        f"JLR's passkey registration asked for something other "
+                        f"than a new passkey (at '{self._stage}')"
+                    )
+                outcome, record = create_credential(meta)
+                for callback in data.get("callbacks", []):
+                    if callback.get("type") == "HiddenValueCallback":
+                        _set(callback, outcome)
+            else:
+                self._fill_registration(data)
+            payload = data
+        raise JlrLoginError(
+            f"JLR's passkey registration did not finish (stopped at '{self._stage}')"
+        )
+
+    @staticmethod
+    def _fill_registration(data: dict[str, Any]) -> None:
+        """Answer the routine prompts the registration journey may show."""
+        for callback in data.get("callbacks", []):
+            kind = callback.get("type")
+            if kind in ("ChoiceCallback", "ConfirmationCallback"):
+                _set(callback, 0)
+            elif kind in ("TextInputCallback", "StringAttributeInputCallback"):
+                # A device-name prompt: this is the label the account holder
+                # will see next to the passkey in JLR's account settings.
+                _set(callback, "Home Assistant")
+
+    def _webauthn_answer(self, data: dict[str, Any]) -> str:
+        """What to put in the passkey prompt's outcome field."""
+        meta = webauthn_metadata(data)
+        if self._passkey is None or meta is None or is_registration(meta):
+            # "unsupported" is what the app sends when the user dismisses the
+            # passkey prompt; it is what drops us to the password step.
+            return "unsupported"
+        try:
+            outcome = get_assertion(meta, self._passkey)
+        except PasskeyNotAllowed as err:
+            raise JlrPasskeyRejected(str(err)) from err
+        self._passkey_sent = True
+        return outcome
+
     # ------------------------------------------------------------------ helpers
     def _authorize_params(self) -> dict[str, str]:
         return {
@@ -247,11 +423,13 @@ class JlrLogin:
         except aiohttp.ClientError as err:
             raise JlrLoginError(f"could not reach JLR sign-in: {err}") from err
 
-    async def _async_authenticate(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _async_authenticate(
+        self, payload: dict[str, Any], url: str = AUTHENTICATE_URL
+    ) -> dict[str, Any]:
         """POST one step of the callback chain."""
         try:
             async with self._session.post(
-                AUTHENTICATE_URL,
+                url,
                 json=payload,
                 headers={
                     "Content-Type": "application/json",
@@ -272,7 +450,7 @@ class JlrLogin:
                     detail = f"{message} (at sign-in step '{self._stage}')"
                     if "time" in message.lower() or "session" in message.lower():
                         raise JlrSessionExpired(detail)
-                    raise JlrLoginError(detail)
+                    raise JlrSignInRefused(detail)
                 if resp.status != 200 or not isinstance(body, dict):
                     raise JlrLoginError(
                         f"JLR sign-in returned {resp.status} "
@@ -297,9 +475,7 @@ class JlrLogin:
             elif kind == "HiddenValueCallback" and (
                 "webauthn" in name.lower() or "webauthn" in stage.lower()
             ):
-                # "unsupported" is what the app sends when the user dismisses
-                # the passkey prompt; it is what drops us to the password step.
-                _set(callback, "unsupported")
+                _set(callback, self._webauthn_answer(data))
             elif kind == "PasswordCallback":
                 _set(callback, password)
             elif kind in ("ChoiceCallback", "ConfirmationCallback"):
